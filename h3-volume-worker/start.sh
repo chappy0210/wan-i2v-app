@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Point ComfyUI at the model folders on the attached volume (mounted at
-# /runpod-volume on RunPod Serverless) via a generated
+# Point ComfyUI at the H3 model folders via a generated
 # extra_model_paths.yaml, then start ComfyUI in the background and the
 # RunPod handler in the foreground.
 #
-# Layout note: the weights live under models/{diffusion_models,
-# text_encoders,vae,loras} (the benchmark-era layout), while the volume
-# root also carries a loras/ folder with the Unlocked/Nudification LoRAs.
-# The v1 script only accepted root-level folders, so it never wrote the
-# yaml and every job failed with model-not-found. v2 detects the real
-# base by looking for the diffusion model file itself, and merges both
-# loras locations into one symlink directory for ComfyUI.
+# Weight sources, in priority order:
+#   1. RunPod Model Cache snapshot for Comfy-Org/MiniMax-H3 (fast local
+#      placement, the same source the production cache endpoint uses).
+#      Used for diffusion_models / text_encoders / vae when the snapshot
+#      carries the Ref2VA diffusion model.
+#   2. The attached volume (mounted at /runpod-volume), layout
+#      models/{diffusion_models,text_encoders,vae,loras} with an extra
+#      loras/ folder at the volume root. This was v2's only source; it
+#      works but cold-start reads of ~35 GB over the network exceed the
+#      20-minute job execution timeout, so it is now the fallback.
+# LoRAs always come from the volume (both loras locations merged into
+# one symlink directory), so LoRA files can be swapped without an image
+# rebuild regardless of where the base weights come from.
 set -e
 
 export HF_HUB_OFFLINE=1
@@ -18,27 +23,55 @@ export TRANSFORMERS_OFFLINE=1
 
 VOLUME_DIR="/runpod-volume"
 DIFFUSION_MODEL="minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+CACHE_MODEL_DIR="$VOLUME_DIR/huggingface-cache/hub/models--Comfy-Org--MiniMax-H3"
 
-# Detect the model base: the first candidate that actually contains the
-# diffusion model file wins.
-MODEL_BASE=""
-for candidate in "$VOLUME_DIR/models" "$VOLUME_DIR"; do
-  if [ -f "$candidate/diffusion_models/$DIFFUSION_MODEL" ]; then
-    MODEL_BASE="$candidate"
-    break
+# --- Resolve the Model Cache snapshot (same logic as the cache worker) ---
+SNAPSHOT=""
+if [ -f "$CACHE_MODEL_DIR/refs/main" ]; then
+  HASH="$(cat "$CACHE_MODEL_DIR/refs/main" | tr -d '[:space:]')"
+  if [ -d "$CACHE_MODEL_DIR/snapshots/$HASH" ]; then
+    SNAPSHOT="$CACHE_MODEL_DIR/snapshots/$HASH"
   fi
-done
+fi
+if [ -z "$SNAPSHOT" ] && [ -d "$CACHE_MODEL_DIR/snapshots" ]; then
+  SNAPSHOT="$(ls -d "$CACHE_MODEL_DIR"/snapshots/*/ 2>/dev/null | head -n 1)"
+  SNAPSHOT="${SNAPSHOT%/}"
+fi
+
+MODEL_BASE=""
+MODEL_SOURCE=""
+if [ -n "$SNAPSHOT" ] && [ -f "$SNAPSHOT/diffusion_models/$DIFFUSION_MODEL" ]; then
+  MODEL_BASE="$SNAPSHOT"
+  MODEL_SOURCE="Model Cache"
+  echo "[start] Using Model Cache snapshot: $SNAPSHOT"
+else
+  if [ -n "$SNAPSHOT" ]; then
+    echo "[start] Cache snapshot found at $SNAPSHOT but $DIFFUSION_MODEL is not in it; falling back to volume models."
+  else
+    echo "[start] No Model Cache snapshot found under $CACHE_MODEL_DIR; falling back to volume models."
+  fi
+  # v2 behaviour: the first candidate that actually contains the
+  # diffusion model file wins.
+  for candidate in "$VOLUME_DIR/models" "$VOLUME_DIR"; do
+    if [ -f "$candidate/diffusion_models/$DIFFUSION_MODEL" ]; then
+      MODEL_BASE="$candidate"
+      MODEL_SOURCE="volume"
+      break
+    fi
+  done
+  if [ -n "$MODEL_BASE" ]; then
+    echo "[start] Using volume models at $MODEL_BASE"
+  fi
+fi
 
 if [ -n "$MODEL_BASE" ]; then
-  echo "[start] Using volume models at $MODEL_BASE"
-
-  # Merge the LoRA files from both locations (the base's loras/ and the
-  # volume root's loras/) into one directory of symlinks, so ComfyUI
+  # Merge the LoRA files from both volume locations (models/loras and
+  # the volume root's loras/) into one directory of symlinks, so ComfyUI
   # sees all of them through a single loras path.
   LORAS_DIR="/comfyui/volume_loras"
   mkdir -p "$LORAS_DIR"
   lora_count=0
-  for src in "$MODEL_BASE/loras" "$VOLUME_DIR/loras"; do
+  for src in "$VOLUME_DIR/models/loras" "$VOLUME_DIR/loras"; do
     [ -d "$src" ] || continue
     for f in "$src"/*.safetensors; do
       [ -e "$f" ] || continue
@@ -54,22 +87,25 @@ if [ -n "$MODEL_BASE" ]; then
     done
   done
   echo "[start] Linked $lora_count LoRA file(s) into $LORAS_DIR"
+  echo "[start] Base weights source: $MODEL_SOURCE ($MODEL_BASE)"
 
   cat > /comfyui/extra_model_paths.yaml <<EOF
-h3volume:
+h3models:
     diffusion_models: $MODEL_BASE/diffusion_models
     text_encoders: $MODEL_BASE/text_encoders
     vae: $MODEL_BASE/vae
     loras: $LORAS_DIR
 EOF
 else
-  echo "[start] WARNING: H3 diffusion model ($DIFFUSION_MODEL) not found under $VOLUME_DIR"
+  echo "[start] WARNING: H3 diffusion model ($DIFFUSION_MODEL) not found in cache or under $VOLUME_DIR"
   echo "[start] Volume listing, depth 2 (for debugging):"
   if [ -d "$VOLUME_DIR" ]; then
     find "$VOLUME_DIR" -maxdepth 2 | sort
   else
     echo "[start] (no volume dir)"
   fi
+  echo "[start] Cache hub listing (for debugging):"
+  ls -la "$VOLUME_DIR/huggingface-cache/hub/" 2>/dev/null || echo "[start] (no cache hub dir)"
   # Continue anyway: jobs will fail with model-not-found, which surfaces
   # the problem per-job instead of crash-looping the worker.
 fi
