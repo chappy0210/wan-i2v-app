@@ -1,4 +1,4 @@
-name: Build Qwen Image Edit worker v1 image
+name: Build Qwen Image Edit worker v2 image
 
 # NOTE: this file currently lives in qwen-image-edit-worker/ for review.
 # To deploy, it must ALSO be placed at the repo root:
@@ -45,4 +45,4 @@ jobs:
           context: qwen-image-edit-worker
           push: true
           tags: |
-            ghcr.io/chappy0210/qwen-image-edit-worker:v1
+            ghcr.io/chappy0210/qwen-image-edit-worker:v2
