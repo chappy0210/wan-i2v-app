@@ -1,4 +1,7 @@
-# Qwen-Image-Edit-2511 — RunPod Serverless worker (Model Cache version, v1)
+# Qwen-Image-Edit-2511 — RunPod Serverless worker (Model Cache version, v2)
+# v2 (2026-12-04): adds the baked MCNL NSFW LoRA (stock workflow only,
+# behind the handler's mcnl_strength input, default off). Everything
+# else is unchanged from v1.
 #
 # Image editing (start-still creation for the H3 video app) with
 # Qwen-Image-Edit-2511 in ComfyUI, following the exact pattern of the
@@ -29,6 +32,7 @@ ENV PYTHONUNBUFFERED=1 \
     COMFY_PORT=8188 \
     WORKFLOW_STOCK=/app/workflow/qwen_image_edit_stock.json \
     WORKFLOW_LIGHTNING=/app/workflow/qwen_image_edit_lightning.json \
+    WORKFLOW_STOCK_MCNL=/app/workflow/qwen_image_edit_stock_mcnl.json \
     COMFY_OUTPUT_DIR=/comfyui/output
 
 WORKDIR /app
@@ -77,6 +81,20 @@ RUN mkdir -p /app/baked_models/loras \
         || wget -q -O /app/baked_models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors "${LIGHTNING_LORA_URL}") \
     && test "$(stat -c%s /app/baked_models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors)" = "849608296" \
     && echo "${LIGHTNING_LORA_SHA256}  /app/baked_models/loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors" | sha256sum -c -
+
+# --- Baked-in LoRA: MCNL NSFW LoRA for Qwen-Image-Edit-2511 (v2) ----------
+# ScottzillaSystems/qwen-image-edit-plus-nsfw-lora ("MCNL v1",
+# OpenRAIL++). The only surveyed candidate whose HF metadata names
+# Qwen/Qwen-Image-Edit-2511 as its base model. Used only by the
+# stock_mcnl workflow, behind the handler's mcnl_strength input
+# (default 0 = bypassed). Size + SHA-256 pinned from the HF API
+# (2026-12-04), same pattern as the other baked layers.
+ARG MCNL_LORA_URL=https://huggingface.co/ScottzillaSystems/qwen-image-edit-plus-nsfw-lora/resolve/main/qwen-image-edit-plus-nsfw-lora.safetensors
+ARG MCNL_LORA_SHA256=16c4841028615bb82c38e79756c0abad42494d85bca0daebc2939384a74d86bb
+RUN (curl -fL --retry 3 -o /app/baked_models/loras/qwen-image-edit-plus-nsfw-lora.safetensors "${MCNL_LORA_URL}" \
+        || wget -q -O /app/baked_models/loras/qwen-image-edit-plus-nsfw-lora.safetensors "${MCNL_LORA_URL}") \
+    && test "$(stat -c%s /app/baked_models/loras/qwen-image-edit-plus-nsfw-lora.safetensors)" = "590058864" \
+    && echo "${MCNL_LORA_SHA256}  /app/baked_models/loras/qwen-image-edit-plus-nsfw-lora.safetensors" | sha256sum -c -
 
 # --- Worker code -----------------------------------------------------------
 COPY handler.py /app/handler.py
