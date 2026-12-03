@@ -1,5 +1,25 @@
 # Qwen Image Edit Worker — Build Notes (Phase A: code only)
 
+## v2 — MCNL NSFW LoRA baked (2026-12-04, user's go)
+
+- New baked layer: `qwen-image-edit-plus-nsfw-lora.safetensors`
+  (ScottzillaSystems, "MCNL v1", OpenRAIL++; 590,058,864 bytes,
+  SHA-256 16c48410…d86bb, pinned in the Dockerfile). Chosen by the
+  2026-12-04 survey (`~/workspace/research_notes/qwen-image-edit-2511-nsfw-lora-20261203-1529/report.md`):
+  the only candidate whose HF metadata names Qwen-Image-Edit-2511
+  as base. Plan: `V2_MCNL_PLAN.md` in this directory.
+- Handler input `mcnl_strength` (float 0–2, default 0 = bypassed,
+  v1 behaviour unchanged). Stock mode only; lightning + MCNL is
+  rejected with an explicit error (interaction untested in v2).
+- New workflow `qwen_image_edit_stock_mcnl.json`: stock graph +
+  node 4 `LoraLoaderModelOnly` (MCNL) between CFGNorm (3) and
+  KSampler (12); the handler patches `strength_model` per job.
+  `check_models_available` fails fast naming the file when
+  mcnl_strength > 0 and the LoRA is not visible.
+- Local validation 2026-12-04: py_compile OK; validate/load/patch
+  unit checks OK (defaults, range, lightning rejection, strength
+  patch, link integrity of the new workflow JSON).
+
 Status: **code and docs only.** Nothing has been uploaded to GitHub, no
 image has been built, no endpoint exists, and no RunPod job has run.
 Phase A was written and checked locally (handler `py_compile`, both
