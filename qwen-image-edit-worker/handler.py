@@ -41,6 +41,13 @@ template's own note says they are not needed with Comfy-Org files):
   "stock"     (default) 40 steps, cfg 4.0, no LoRA.
   "lightning"            4 steps, cfg 1.0, Lightning LoRA applied.
 
+Worker v2 adds the MCNL NSFW LoRA (baked, see Dockerfile) for the
+stock workflow only: when "mcnl_strength" > 0 the handler runs
+qwen_image_edit_stock_mcnl.json, which inserts a
+LoraLoaderModelOnly (MCNL) between CFGNorm and the KSampler.
+Absent / 0 = bypassed, so v1 behaviour is unchanged. MCNL +
+Lightning is not offered in v2 (interaction untested).
+
 Input (job["input"])
 --------------------
 {
@@ -50,6 +57,8 @@ Input (job["input"])
                                           #   wired as image2 into both
                                           #   encode nodes, unscaled
   "mode": "stock" | "lightning",          # optional, default "stock"
+  "mcnl_strength": 0.8,                   # optional, stock only,
+                                          #   default 0 (off), 0..2
   "steps": 40,                            # optional override
   "cfg": 4.0,                             # optional override
   "seed": 42                              # optional, random if omitted
@@ -87,6 +96,9 @@ WORKFLOW_STOCK = os.environ.get(
 WORKFLOW_LIGHTNING = os.environ.get(
     "WORKFLOW_LIGHTNING", "/app/workflow/qwen_image_edit_lightning.json"
 )
+WORKFLOW_STOCK_MCNL = os.environ.get(
+    "WORKFLOW_STOCK_MCNL", "/app/workflow/qwen_image_edit_stock_mcnl.json"
+)
 COMFY_OUTPUT_DIR = os.environ.get("COMFY_OUTPUT_DIR", "/comfyui/output")
 
 MAX_BASE64_IMAGE_MB = int(os.environ.get("MAX_BASE64_IMAGE_MB", "30"))
@@ -102,6 +114,7 @@ MAX_WAIT_SEC = int(os.environ.get("MAX_WAIT_SEC", "540"))
 # it explicitly when it is missing.
 EXPECTED_UNET = "qwen_image_edit_2511_fp8mixed.safetensors"
 LIGHTNING_LORA = "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"
+MCNL_LORA = "qwen-image-edit-plus-nsfw-lora.safetensors"
 
 # Workflow node ids (identical layout in both workflow files):
 LOAD_IMAGE_NODE = "7"
@@ -110,6 +123,7 @@ NEG_ENCODE_NODE = "10"
 KSAMPLER_NODE = "12"
 SAVE_IMAGE_NODE = "14"
 IMAGE2_NODE = "15"  # added by patch_workflow only when image2 is given
+MCNL_NODE = "4"  # LoraLoaderModelOnly, only in the stock_mcnl workflow
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +192,7 @@ def _loader_options(node_class: str, input_name: str) -> list:
     )
 
 
-def check_models_available(mode: str) -> None:
+def check_models_available(mode: str, mcnl_strength: float = 0.0) -> None:
     """Fail fast (and informatively) if the weights a mode needs are
     not visible to ComfyUI, instead of hanging inside a generation."""
     try:
@@ -194,18 +208,23 @@ def check_models_available(mode: str) -> None:
             f"this host does not contain the fp8mixed DiT under "
             f"split_files/diffusion_models/."
         )
+    wanted_lora = None
     if mode == "lightning":
+        wanted_lora = LIGHTNING_LORA
+    elif mcnl_strength > 0:
+        wanted_lora = MCNL_LORA
+    if wanted_lora:
         try:
             lora_options = _loader_options("LoraLoaderModelOnly", "lora_name")
         except Exception as e:  # noqa: BLE001
             print(f"lora check skipped: {e}", flush=True)
             return
-        if LIGHTNING_LORA not in lora_options:
+        if wanted_lora not in lora_options:
             raise RuntimeError(
-                f"Lightning LoRA not visible to ComfyUI: expected "
-                f"{LIGHTNING_LORA!r}, LoraLoaderModelOnly offers: "
+                f"LoRA not visible to ComfyUI: expected "
+                f"{wanted_lora!r}, LoraLoaderModelOnly offers: "
                 f"{lora_options}. The baked file should be at "
-                f"/app/baked_models/loras/{LIGHTNING_LORA}."
+                f"/app/baked_models/loras/{wanted_lora}."
             )
 
 
@@ -219,8 +238,13 @@ def upload_image(image_bytes: bytes, filename: str) -> str:
     return r.json()["name"]
 
 
-def load_workflow(mode: str) -> dict:
-    path = WORKFLOW_LIGHTNING if mode == "lightning" else WORKFLOW_STOCK
+def load_workflow(mode: str, mcnl_strength: float = 0.0) -> dict:
+    if mode == "lightning":
+        path = WORKFLOW_LIGHTNING
+    elif mcnl_strength > 0:
+        path = WORKFLOW_STOCK_MCNL
+    else:
+        path = WORKFLOW_STOCK
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -243,6 +267,8 @@ def patch_workflow(
     image goes through FluxKontextImageScale).
     """
     wf = copy.deepcopy(workflow)
+    if MCNL_NODE in wf and job_input.get("mcnl_strength"):
+        wf[MCNL_NODE]["inputs"]["strength_model"] = job_input["mcnl_strength"]
     wf[POS_ENCODE_NODE]["inputs"]["prompt"] = job_input["prompt"]
     wf[LOAD_IMAGE_NODE]["inputs"]["image"] = image_name
     wf[KSAMPLER_NODE]["inputs"]["seed"] = job_input["seed"]
@@ -411,11 +437,25 @@ def validate_input(job_input: dict) -> dict:
     if mode not in ("stock", "lightning"):
         raise ValueError("input.mode must be 'stock' or 'lightning'")
 
+    mcnl_strength = (
+        float(job_input["mcnl_strength"])
+        if job_input.get("mcnl_strength") is not None
+        else 0.0
+    )
+    if not (0.0 <= mcnl_strength <= 2.0):
+        raise ValueError("input.mcnl_strength must be between 0 and 2")
+    if mcnl_strength > 0 and mode != "stock":
+        raise ValueError(
+            "input.mcnl_strength is only supported in stock mode "
+            "(worker v2: MCNL + Lightning is untested and not offered)"
+        )
+
     cleaned = {
         "image": job_input["image"],
         "image2": image2,
         "prompt": str(job_input["prompt"]),
         "mode": mode,
+        "mcnl_strength": mcnl_strength,
         "steps": int(job_input["steps"]) if job_input.get("steps") else None,
         "cfg": float(job_input["cfg"]) if job_input.get("cfg") is not None else None,
         "seed": int(job_input.get("seed", random.randint(0, 2**31 - 1))),
@@ -438,7 +478,7 @@ def handler(job: dict) -> dict:
             return {"error": rejection}
 
         comfy_wait_sec = wait_for_comfy()
-        check_models_available(cleaned["mode"])
+        check_models_available(cleaned["mode"], cleaned["mcnl_strength"])
         image_name = upload_image(base64.b64decode(cleaned["image"]), "input.png")
         image2_name = None
         if cleaned["image2"]:
@@ -447,7 +487,7 @@ def handler(job: dict) -> dict:
             )
 
         workflow = patch_workflow(
-            load_workflow(cleaned["mode"]),
+            load_workflow(cleaned["mode"], cleaned["mcnl_strength"]),
             cleaned,
             image_name,
             image2_name,
