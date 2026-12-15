@@ -1,0 +1,34 @@
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+
+----------------------------------------------------------------------
+
+This container image bundles the following MiniMax H3 Model Derivative
+weights, each governed by the MiniMax H3 Community License Agreement
+(full text: licenses/MiniMax-H3-Community-License.txt in this image,
+also at /app/licenses/MiniMax-H3-Community-License.txt):
+
+  pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors
+      pi-H3 1.5 2-step DWD adapter — Lakonik/pi-H3 (Hugging Face)
+  pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors
+      pi-H3 1.5 4-step DWD adapter — Lakonik/pi-H3 (Hugging Face)
+  minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors
+      FL2VA Turbo 4-step LoRA v1.3 — lightx2v/Minimax-h3-Turbo
+  Vagina_minimax-h3_epoch20.safetensors
+  hmpussy_v6_epoch30.safetensors
+  HMPenis_v2_e35.safetensors
+  HMCumshot_V2.safetensors
+      — Hearmeman/minimax-h3-loras
+  MMH3-I2V-NSFWUnlockedV2-lora.safetensors
+  MMH3-Hybrid-PenisHelperV2-lora.safetensors
+  MMH3-I2V-Deepthroat-lora.safetensors
+  MMH3-I2V-CloseUpBlowjob-lora.safetensors
+      — iamgroot1212/minimax-h3-loras
+
+The weight files above are included unmodified (byte size and SHA-256
+verified at image build time against the values published by their
+source repositories). What was modified/assembled for this image is
+listed in licenses/CHANGES.md, per Section III.2 of the license.
+
+This image is for the image owner's personal use and is published
+only to a private container registry package. It is not offered for
+redistribution. Powered by MiniMax H3.
