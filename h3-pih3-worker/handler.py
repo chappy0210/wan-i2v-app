@@ -5,16 +5,22 @@ production cache endpoint keeps worker v14 / ComfyUI v0.44.0.
 
 Base weights come from the Model Cache snapshot (fallback: Global
 Volume models/), the pi-H3 DWD adapters and the Unlocked LoRA from
-the Global Volume loras/ folders (start.sh symlink merge). Dense
-attention: the official workflow's BlockSparseAttention node is
-deliberately omitted (built-in Sol-Attn degrades pi-H3 per upstream
-docs; Spark/KJ-Sol add compat/compile risk) so the comparison with
-Turbo is apples-to-apples.
+the Global Volume loras/ folders (start.sh symlink merge).
+
+Attention modes (input "attention"):
+  "sol"   (default, v5 ceiling test) official built-in Sol-Attn via
+          BlockSparseAttention with the official pi-H3-1_5-DWD
+          settings, on PyTorch cu130. Upstream docs warn the
+          built-in Sol-Attn visibly degrades pi-H3 quality; this
+          mode exists to measure the best-case cost.
+  "dense" the v4 configuration (no sparse node), kept recoverable
+          for quality comparison on the same image.
 
 Model chain: UNETLoader (FL2VA INT8) -> Load LakonLab Adapter
 (2- or 4-step DWD, strength 1.0) -> Unlocked LoRA (optional,
 bypassed when strength 0/null) -> MiniMaxH3SigmaShift 12/3 ->
-BasicGuider / pi-Flow Scheduler (min_raw_t=0, max_raw_t=1.0,
+[BlockSparseAttention, sol mode only] -> BasicGuider /
+pi-Flow Scheduler (min_raw_t=0, max_raw_t=1.0,
 final_step_size_scale=0.5) -> euler -> DWD Decode (video) +
 VAEDecodeAudio (audio) -> CreateVideo 24fps -> SaveVideo.
 
@@ -27,6 +33,7 @@ Input (job["input"])
   "width": 640, "height": 960,            # optional
   "duration": 5.0,                        # optional seconds (4-15)
   "pih3_steps": 2,                        # 2 or 4 (adapter+schedule)
+  "attention": "sol",                     # "sol" (default) or "dense"
   "seed": 261662374822964,                # optional, random if omitted
   "unlocked_strength": 0.5                # optional, default 0.5;
                                           #   0 or null = do not apply
@@ -35,7 +42,9 @@ Input (job["input"])
 Output
 ------
 {"video_base64": "...", "filename": "...", "seed": ..., "format": "mp4",
- "pih3_steps": 2, "adapter": "...", "timing_sec": {...}}
+ "pih3_steps": 2, "attention": "sol", "adapter": "...",
+ "timing_sec": {...}, "node_timing_sec": {...},
+ "device": {...}, "versions": {...}}
 or {"error": "..."} on failure (COMPLETED job with error field, the
 existing worker convention).
 """
@@ -46,6 +55,7 @@ import glob
 import json
 import os
 import random
+import threading
 import time
 import uuid
 
@@ -62,6 +72,9 @@ COMFY_BASE = f"http://{COMFY_HOST}:{COMFY_PORT}"
 WORKFLOW_PIH3 = os.environ.get(
     "WORKFLOW_PIH3", "/app/workflow/minimax_h3_pih3_api.json"
 )
+WORKFLOW_PIH3_SOL = os.environ.get(
+    "WORKFLOW_PIH3_SOL", "/app/workflow/minimax_h3_pih3_sol_api.json"
+)
 COMFY_OUTPUT_DIR = os.environ.get("COMFY_OUTPUT_DIR", "/comfyui/output")
 
 DEFAULT_WIDTH = 640
@@ -70,7 +83,9 @@ DEFAULT_DURATION = 5.0
 FPS = 24
 
 MAX_BASE64_VIDEO_MB = int(os.environ.get("MAX_BASE64_VIDEO_MB", "15"))
-POLL_INTERVAL_SEC = 5
+# 1 s polling: the v4 5 s interval added up to 5 s of quantization
+# error to the measured generation time (SPEED_ANALYSIS.md).
+POLL_INTERVAL_SEC = 1
 # Internal deadline: pi-H3 runs are 2/4 steps, so anything past
 # 300 s is a hang, not a slow generation. Capping here bounds
 # one run at ~$0.158 (300 s x $1.89/hr) instead of the
@@ -94,6 +109,8 @@ REQUIRED_NODE_CLASSES = (
     "DWD Decode",
     "MiniMaxH3SigmaShift",
 )
+ATTENTION_MODES = ("sol", "dense")
+DEFAULT_ATTENTION = "sol"
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +167,35 @@ def wait_for_comfy(timeout_sec: int = 240) -> float:
     )
 
 
+def system_info() -> dict:
+    """GPU + version record for the job output (best effort).
+
+    The ceiling test must prove which GPU and which PyTorch/CUDA
+    build actually ran; /system_stats carries all of it.
+    """
+    info = {"device": {}, "versions": {}}
+    try:
+        stats = requests.get(f"{COMFY_BASE}/system_stats", timeout=10).json()
+        system = stats.get("system", {})
+        info["versions"] = {
+            "comfyui": system.get("comfyui_version"),
+            "python": system.get("python_version"),
+            "pytorch": system.get("pytorch_version"),
+        }
+        devices = stats.get("devices", [])
+        if devices:
+            d = devices[0]
+            info["device"] = {
+                "name": d.get("name"),
+                "type": d.get("type"),
+                "vram_total": d.get("vram_total"),
+                "vram_free": d.get("vram_free"),
+            }
+    except Exception:  # noqa: BLE001 - diagnostics must not fail the job
+        pass
+    return info
+
+
 EXPECTED_UNET = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 
 
@@ -174,7 +220,10 @@ def check_models_available(cleaned: dict) -> None:
     r = requests.get(f"{COMFY_BASE}/object_info", timeout=60)
     r.raise_for_status()
     present = set(r.json().keys())
-    missing = [c for c in REQUIRED_NODE_CLASSES if c not in present]
+    required = list(REQUIRED_NODE_CLASSES)
+    if cleaned.get("attention") == "sol":
+        required.append("BlockSparseAttention")
+    missing = [c for c in required if c not in present]
     if missing:
         raise RuntimeError(
             f"Required ComfyUI node classes missing: {missing}. "
@@ -211,8 +260,9 @@ def upload_image(image_bytes: bytes, filename: str) -> str:
     return r.json()["name"]
 
 
-def load_workflow() -> dict:
-    with open(WORKFLOW_PIH3, "r", encoding="utf-8") as f:
+def load_workflow(attention: str = DEFAULT_ATTENTION) -> dict:
+    path = WORKFLOW_PIH3_SOL if attention == "sol" else WORKFLOW_PIH3
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -243,7 +293,8 @@ def patch_workflow(workflow: dict, job_input: dict, image_name: str) -> dict:
 
     Node ids: 92 SaveVideo, 124 pi-Flow Scheduler, 129 RandomNoise,
     136 MiniMaxH3ImageToVideo, 137 LoadImage,
-    140 Load LakonLab Adapter, 146 Unlocked LoRA.
+    140 Load LakonLab Adapter, 146 Unlocked LoRA,
+    149 BlockSparseAttention (sol workflow only, fixed settings).
     pih3_steps switches BOTH the adapter file and the scheduler step
     count, mirroring the official workflow's linked switch.
     """
@@ -291,55 +342,186 @@ def _queue_snapshot() -> str:
     return state
 
 
-def queue_and_wait(workflow: dict) -> tuple[dict, float]:
-    """Queue the workflow; return (outputs, generation_seconds).
+class NodeTimer:
+    """Per-node execution timing from ComfyUI's websocket events.
+
+    Best effort only: any failure leaves timing empty and never
+    affects the job. Node duration = time from its "executing"
+    event until the next node's "executing" event (or the final
+    "execution_success" / "executing" with node null).
+    """
+
+    def __init__(self, client_id: str, workflow: dict):
+        self.client_id = client_id
+        self.class_by_node = {
+            node_id: node.get("class_type", "?")
+            for node_id, node in workflow.items()
+        }
+        self.prompt_id = None
+        self.events = []  # (monotonic_ts, kind, node_id)
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def _run(self) -> None:
+        try:
+            import websocket  # websocket-client, in requirements.txt
+        except ImportError:
+            return
+        ws = None
+        try:
+            ws = websocket.create_connection(
+                f"ws://{COMFY_HOST}:{COMFY_PORT}/ws?clientId={self.client_id}",
+                timeout=10,
+            )
+            ws.settimeout(2)
+            while not self._stop.is_set():
+                try:
+                    message = ws.recv()
+                except Exception:  # noqa: BLE001 - timeout or close
+                    if self._stop.is_set():
+                        break
+                    continue
+                if isinstance(message, bytes):
+                    continue  # binary preview frames
+                try:
+                    payload = json.loads(message)
+                except (TypeError, ValueError):
+                    continue
+                kind = payload.get("type")
+                data = payload.get("data") or {}
+                if self.prompt_id and data.get("prompt_id") not in (
+                    None,
+                    self.prompt_id,
+                ):
+                    continue
+                if kind == "executing":
+                    self.events.append(
+                        (time.monotonic(), "executing", data.get("node"))
+                    )
+                elif kind in ("execution_success", "execution_error"):
+                    self.events.append((time.monotonic(), kind, None))
+        except Exception:  # noqa: BLE001 - timing must not fail the job
+            pass
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def durations(self) -> dict:
+        """{node_id: {"class_type": ..., "sec": ...}} in execution order."""
+        result = {}
+        current_node = None
+        current_start = None
+        for ts, kind, node_id in self.events:
+            if kind == "executing" and node_id == current_node:
+                continue
+            if current_node is not None and current_start is not None:
+                entry = result.setdefault(
+                    str(current_node),
+                    {
+                        "class_type": self.class_by_node.get(
+                            str(current_node), "?"
+                        ),
+                        "sec": 0.0,
+                    },
+                )
+                entry["sec"] = round(entry["sec"] + (ts - current_start), 2)
+            if kind == "executing":
+                current_node = node_id
+                current_start = ts if node_id is not None else None
+            else:  # execution_success / execution_error
+                current_node = None
+                current_start = None
+        return result
+
+
+def _history_timing(status: dict) -> dict:
+    """Execution window from history status messages (ms timestamps),
+    as a cross-check on the websocket node timing."""
+    stamps = {}
+    for event, data in status.get("messages", []) or []:
+        if isinstance(data, dict) and "timestamp" in data:
+            stamps[event] = data["timestamp"]
+    timing = {}
+    if "execution_start" in stamps and "execution_success" in stamps:
+        timing["history_execution_sec"] = round(
+            (stamps["execution_success"] - stamps["execution_start"]) / 1000.0, 2
+        )
+    return timing
+
+
+def queue_and_wait(workflow: dict) -> tuple[dict, float, dict]:
+    """Queue the workflow; return (outputs, generation_seconds, timing).
 
     Diagnostics: a rejected prompt raises with ComfyUI's response body
     (node_errors), and a timeout raises with the live queue/device state,
     so a failed job explains itself without worker-log access.
     """
     client_id = str(uuid.uuid4())
-    r = requests.post(
-        f"{COMFY_BASE}/prompt",
-        json={"prompt": workflow, "client_id": client_id},
-        timeout=60,
-    )
-    if r.status_code != 200:
-        raise RuntimeError(
-            f"ComfyUI rejected the prompt (HTTP {r.status_code}): {r.text[:1500]}"
-        )
-    payload = r.json()
-    if payload.get("error") or payload.get("node_errors"):
-        raise RuntimeError(
-            f"ComfyUI rejected the prompt: error={payload.get('error')} "
-            f"node_errors={json.dumps(payload.get('node_errors'))[:1500]}"
-        )
-    prompt_id = payload["prompt_id"]
-
-    started = time.time()
-    deadline = started + MAX_WAIT_SEC
-    last_state = "not polled yet"
-    while time.time() < deadline:
-        time.sleep(POLL_INTERVAL_SEC)
-        h = requests.get(f"{COMFY_BASE}/history/{prompt_id}", timeout=30)
-        h.raise_for_status()
-        history = h.json()
-        if prompt_id in history:
-            status = history[prompt_id].get("status", {})
-            if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI execution error: {status}")
-            return history[prompt_id].get("outputs", {}), time.time() - started
-        last_state = _queue_snapshot()
-    # Stop the hung generation so it does not keep burning billed
-    # time after this job has already failed.
+    timer = NodeTimer(client_id, workflow)
+    timer.start()
     try:
-        requests.post(f"{COMFY_BASE}/interrupt", timeout=10)
-    except Exception:  # noqa: BLE001 - best effort only
-        pass
-    raise RuntimeError(
-        f"Timed out after {MAX_WAIT_SEC}s waiting for generation "
-        f"(prompt_id={prompt_id}, last state: {last_state})"
-    )
+        r = requests.post(
+            f"{COMFY_BASE}/prompt",
+            json={"prompt": workflow, "client_id": client_id},
+            timeout=60,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(
+                f"ComfyUI rejected the prompt (HTTP {r.status_code}): {r.text[:1500]}"
+            )
+        payload = r.json()
+        if payload.get("error") or payload.get("node_errors"):
+            raise RuntimeError(
+                f"ComfyUI rejected the prompt: error={payload.get('error')} "
+                f"node_errors={json.dumps(payload.get('node_errors'))[:1500]}"
+            )
+        prompt_id = payload["prompt_id"]
+        timer.prompt_id = prompt_id
+
+        started = time.time()
+        deadline = started + MAX_WAIT_SEC
+        last_state = "not polled yet"
+        while time.time() < deadline:
+            time.sleep(POLL_INTERVAL_SEC)
+            h = requests.get(f"{COMFY_BASE}/history/{prompt_id}", timeout=30)
+            h.raise_for_status()
+            history = h.json()
+            if prompt_id in history:
+                status = history[prompt_id].get("status", {})
+                if status.get("status_str") == "error":
+                    raise RuntimeError(f"ComfyUI execution error: {status}")
+                timing = {"nodes": timer.durations()}
+                timing.update(_history_timing(status))
+                return (
+                    history[prompt_id].get("outputs", {}),
+                    time.time() - started,
+                    timing,
+                )
+            last_state = _queue_snapshot()
+        # Stop the hung generation so it does not keep burning billed
+        # time after this job has already failed.
+        try:
+            requests.post(f"{COMFY_BASE}/interrupt", timeout=10)
+        except Exception:  # noqa: BLE001 - best effort only
+            pass
+        raise RuntimeError(
+            f"Timed out after {MAX_WAIT_SEC}s waiting for generation "
+            f"(prompt_id={prompt_id}, last state: {last_state})"
+        )
+    finally:
+        timer.stop()
 
 
 def find_video(outputs: dict, filename_prefix: str) -> str | None:
@@ -440,6 +622,10 @@ def validate_input(job_input: dict) -> dict:
     if pih3_steps not in ADAPTER_BY_STEPS:
         raise ValueError("input.pih3_steps must be 2 or 4")
 
+    attention = str(job_input.get("attention", DEFAULT_ATTENTION)).lower()
+    if attention not in ATTENTION_MODES:
+        raise ValueError("input.attention must be 'sol' or 'dense'")
+
     cleaned = {
         "image": job_input["image"],
         "prompt": str(job_input["prompt"]),
@@ -447,6 +633,7 @@ def validate_input(job_input: dict) -> dict:
         "height": int(job_input.get("height", DEFAULT_HEIGHT)),
         "duration": float(job_input.get("duration", DEFAULT_DURATION)),
         "pih3_steps": pih3_steps,
+        "attention": attention,
         "seed": int(job_input.get("seed", random.randint(0, 2**31 - 1))),
         "filename_prefix": f"video/h3_{uuid.uuid4().hex[:8]}",
         "unlocked_strength": _parse_lora_strength(
@@ -470,12 +657,15 @@ def handler(job: dict) -> dict:
             return {"error": rejection}
 
         comfy_wait_sec = wait_for_comfy()
+        info = system_info()
         check_models_available(cleaned)
         image_bytes = base64.b64decode(cleaned["image"])
         image_name = upload_image(image_bytes, "input.png")
 
-        workflow = patch_workflow(load_workflow(), cleaned, image_name)
-        outputs, generation_sec = queue_and_wait(workflow)
+        workflow = patch_workflow(
+            load_workflow(cleaned["attention"]), cleaned, image_name
+        )
+        outputs, generation_sec, timing = queue_and_wait(workflow)
 
         filename = find_video(outputs, cleaned["filename_prefix"])
         if not filename:
@@ -492,21 +682,29 @@ def handler(job: dict) -> dict:
                 "filename": filename,
             }
 
+        timing_sec = {
+            "comfy_ready_wait": round(comfy_wait_sec, 1),
+            "generation": round(generation_sec, 1),
+        }
+        if "history_execution_sec" in timing:
+            timing_sec["history_execution"] = timing["history_execution_sec"]
+
         return {
             "video_base64": base64.b64encode(video_bytes).decode("utf-8"),
             "filename": filename,
             "seed": cleaned["seed"],
             "format": "mp4",
             "pih3_steps": cleaned["pih3_steps"],
+            "attention": cleaned["attention"],
             "adapter": ADAPTER_BY_STEPS[cleaned["pih3_steps"]],
             "unlocked_strength": cleaned["unlocked_strength"],
             "width": cleaned["width"],
             "height": cleaned["height"],
             "duration": cleaned["duration"],
-            "timing_sec": {
-                "comfy_ready_wait": round(comfy_wait_sec, 1),
-                "generation": round(generation_sec, 1),
-            },
+            "timing_sec": timing_sec,
+            "node_timing_sec": timing.get("nodes", {}),
+            "device": info["device"],
+            "versions": info["versions"],
         }
     except Exception as exc:  # Return a clean error instead of crashing the worker.
         return {"error": f"{type(exc).__name__}: {exc}"}
