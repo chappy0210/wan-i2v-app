@@ -1,0 +1,10 @@
+# Weightless probe image for the GHCR first-push visibility gate.
+# Pushed as ghcr.io/chappy0210/h3-worker-private:visibility-probe
+# BEFORE any image containing weights. Contains no code and no
+# weights — if the new package turns out public, nothing has leaked
+# and the package can be deleted and recreated under another name.
+# Deliberately NO org.opencontainers.image.source label: linking the
+# package to the public source repository could make it inherit the
+# repository's public visibility.
+FROM scratch
+LABEL org.opencontainers.image.title="h3-worker-private visibility probe (no weights, no code)"
