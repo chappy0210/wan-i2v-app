@@ -1,0 +1,219 @@
+{
+  "119": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    }
+  },
+  "120": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    }
+  },
+  "121": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "120",
+        0
+      ]
+    }
+  },
+  "122": {
+    "class_type": "DWD Decode",
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ]
+    }
+  },
+  "123": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    }
+  },
+  "124": {
+    "class_type": "pi-Flow Scheduler",
+    "inputs": {
+      "final_step_size_scale": 0.5,
+      "max_raw_t": 1.0,
+      "min_raw_t": 0,
+      "model": [
+        "149",
+        0
+      ],
+      "steps": 2
+    }
+  },
+  "125": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "guider": [
+        "126",
+        0
+      ],
+      "latent_image": [
+        "136",
+        1
+      ],
+      "noise": [
+        "129",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "124",
+        0
+      ]
+    }
+  },
+  "126": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "conditioning": [
+        "136",
+        0
+      ],
+      "model": [
+        "149",
+        0
+      ]
+    }
+  },
+  "127": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "128": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "device": "default",
+      "type": "minimax"
+    }
+  },
+  "129": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 261662374822964
+    }
+  },
+  "130": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "audio": [
+        "121",
+        0
+      ],
+      "bit_depth": 8,
+      "fps": 24.0,
+      "images": [
+        "122",
+        0
+      ]
+    }
+  },
+  "136": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": [
+        "128",
+        0
+      ],
+      "first_frame": [
+        "137",
+        0
+      ],
+      "height": 960,
+      "length": 124,
+      "prompt": "",
+      "vae": [
+        "119",
+        0
+      ],
+      "width": 640
+    }
+  },
+  "137": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "input.png"
+    }
+  },
+  "140": {
+    "class_type": "Load LakonLab Adapter",
+    "inputs": {
+      "adapter_name": "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
+      "adapter_strength": 1.0,
+      "model": [
+        "127",
+        0
+      ]
+    }
+  },
+  "146": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "lora_name": "MMH3-I2V-NSFWUnlockedV2-lora.safetensors",
+      "model": [
+        "140",
+        0
+      ],
+      "strength_model": 0.5
+    }
+  },
+  "148": {
+    "class_type": "MiniMaxH3SigmaShift",
+    "inputs": {
+      "model": [
+        "146",
+        0
+      ],
+      "shift_audio": 3,
+      "shift_video": 12
+    }
+  },
+  "92": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "codec": "auto",
+      "filename_prefix": "video/pi-H3",
+      "format": "auto",
+      "video": [
+        "130",
+        0
+      ]
+    }
+  },
+  "149": {
+    "class_type": "BlockSparseAttention",
+    "inputs": {
+      "model": [
+        "148",
+        0
+      ],
+      "selection": "sol-attn",
+      "selection.tau": 1.0,
+      "start_percent": 0.0,
+      "end_percent": 1.0,
+      "dense_blocks": "0, 1",
+      "min_tokens": 12288,
+      "extra_tokens": 0,
+      "sink_conditioning": "exact_kv_and_rows",
+      "verbose": true
+    }
+  }
+}
