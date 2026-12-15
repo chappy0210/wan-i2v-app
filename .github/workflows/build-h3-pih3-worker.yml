@@ -40,4 +40,4 @@ jobs:
           context: h3-pih3-worker
           push: true
           tags: |
-            ghcr.io/chappy0210/h3-volume-worker:v4-pih3
+            ghcr.io/chappy0210/h3-volume-worker:v5-pih3-sol
