@@ -1,0 +1,154 @@
+name: Build H3 worker v15 image (private package)
+
+# NOTE: this file currently lives in h3-worker-v15/ for review. To deploy,
+# it must be placed at the repo root:
+#   .github/workflows/build-h3-worker-v15.yml
+# (GitHub Actions only runs workflows from that directory.)
+#
+# MANUAL DISPATCH ONLY — deliberately no push trigger. The image
+# contains MiniMax H3 Community License derivative weights and must
+# only ever land in the PRIVATE package
+# ghcr.io/chappy0210/h3-worker-private. A package that is created
+# public can never be made private again, so the first push to the
+# new package name is a weightless probe, and the weights-bearing
+# jobs refuse to run unless the operator confirms the package was
+# verified private. Sequence (BUILD_RUN.md has the full procedure):
+#   1. target=probe          -> pushes :visibility-probe (no weights)
+#   2. verify in GitHub UI that package h3-worker-private is Private
+#      (if Public: delete the package, pick a new name, start over;
+#       do NOT proceed)
+#   3. target=v15            -> builds + pushes :v15 (weights)
+#   4. target=rollback-copy  -> copies the current public v14 image
+#      into the private package as :v14-rollback (crane copy; the
+#      source is already public, the copy adds no new exposure)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "What to publish"
+        type: choice
+        required: true
+        options:
+          - probe
+          - v15
+          - rollback-copy
+      confirm_private:
+        description: "For v15 / rollback-copy: I verified in the GitHub UI that package h3-worker-private is PRIVATE"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  probe:
+    if: inputs.target == 'probe'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push weightless visibility probe
+        uses: docker/build-push-action@v6
+        with:
+          context: h3-worker-v15
+          file: h3-worker-v15/Dockerfile.probe
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/chappy0210/h3-worker-private:visibility-probe
+
+      - name: Next step
+        run: |
+          echo "STOP. Open GitHub -> profile -> Packages -> h3-worker-private"
+          echo "and confirm the package visibility is Private."
+          echo "If it is Public: delete the package and do not push weights;"
+          echo "a public package can never be made private again."
+          echo "Only after confirming Private, re-run with target=v15 and"
+          echo "confirm_private checked."
+
+  v15:
+    if: inputs.target == 'v15'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Visibility gate
+        if: inputs.confirm_private != true
+        run: |
+          echo "::error::Refusing to push a weights-bearing image without"
+          echo "::error::confirm_private. Run target=probe first and verify"
+          echo "::error::package h3-worker-private is Private in the GitHub UI."
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - name: Free up disk space (the CUDA base image is ~10 GB, adapters add ~4.4 GB)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push v15 (private package only)
+        uses: docker/build-push-action@v6
+        with:
+          context: h3-worker-v15
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/chappy0210/h3-worker-private:v15
+
+  rollback-copy:
+    if: inputs.target == 'rollback-copy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Visibility gate
+        if: inputs.confirm_private != true
+        run: |
+          echo "::error::Refusing to copy into h3-worker-private without"
+          echo "::error::confirm_private. Run target=probe first and verify"
+          echo "::error::the package is Private in the GitHub UI."
+          exit 1
+
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Server-side copy of the exact image production runs today.
+      # The source package is already public; this only creates the
+      # private rollback copy that must exist (and be pull-verified)
+      # before the old public packages are deleted.
+      - name: Copy v14 into private package as rollback
+        run: |
+          crane copy \
+            ghcr.io/chappy0210/h3-cache-worker:v14 \
+            ghcr.io/chappy0210/h3-worker-private:v14-rollback
+          crane digest ghcr.io/chappy0210/h3-cache-worker:v14
+          crane digest ghcr.io/chappy0210/h3-worker-private:v14-rollback
